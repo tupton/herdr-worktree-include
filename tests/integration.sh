@@ -241,6 +241,47 @@ test_copy_failure_preserves_partial_destination() {
   assert_output_contains "copy 0, skipped 1"
 }
 
+test_change_after_first_copy() {
+  local change=$1 real_cp warning
+  real_cp=$(command -v cp) || return 1
+  printf 'mode=copy\n' >"$REPO/.herdr-worktree-include"
+  printf 'first.env\nmiddle.env\nlast.env\n' >"$REPO/.worktreeinclude"
+  printf 'first\n' >"$REPO/first.env"
+  printf 'middle\n' >"$REPO/middle.env"
+  printf 'last\n' >"$REPO/last.env"
+  ignore_locally '*.env'
+
+  mkdir "$TEST_ROOT/bin"
+  cat >"$TEST_ROOT/bin/cp" <<'EOF'
+#!/usr/bin/env bash
+"$REAL_CP" "$@" || exit 1
+if [[ ${@: -1} == "$DEST/first.env" ]]; then
+  case $CHANGE in
+    remove-source) rm "$SOURCE/middle.env" ;;
+    occupy-destination) printf 'existing\n' >"$DEST/middle.env" ;;
+  esac
+fi
+EOF
+  chmod +x "$TEST_ROOT/bin/cp"
+  CHANGE="$change" REAL_CP="$real_cp" SOURCE="$REPO" DEST="$WORKTREE" \
+    PATH="$TEST_ROOT/bin:$PATH" run_plugin
+
+  [[ $STATUS -eq 0 ]] || { fail "plugin exited $STATUS"; return 1; }
+  assert_content "$WORKTREE/first.env" first || return 1
+  assert_content "$WORKTREE/last.env" last || return 1
+  if [[ $change == remove-source ]]; then
+    assert_missing "$WORKTREE/middle.env" || return 1
+    warning="source is no longer a regular file or symlink: $REPO/middle.env"
+  else
+    assert_content "$WORKTREE/middle.env" existing || return 1
+    warning="destination exists: $WORKTREE/middle.env"
+  fi
+  [[ $OUTPUT == "copied: $REPO/first.env -> $WORKTREE/first.env
+worktree-include: $warning
+copied: $REPO/last.env -> $WORKTREE/last.env
+worktree-include: copy 2, skipped 1" ]] || fail "unexpected output after $change: $OUTPUT"
+}
+
 test_leading_slash_and_duplicate_declarations() {
   printf '/.env\n.env\n' >"$REPO/.worktreeinclude"
   printf 'secret\n' >"$REPO/.env"
@@ -341,6 +382,20 @@ test_directories_and_special_files_are_warned_and_skipped() {
   assert_selected ".env" || return 1
   assert_output_contains "not a regular file or symlink: cache" || return 1
   assert_output_contains "not a regular file or symlink: runtime.pipe"
+}
+
+test_missing_and_non_directory_source_parents() {
+  printf 'missing/local.env\nblocked/local.env\nvalid.env\n' >"$REPO/.worktreeinclude"
+  printf 'file\n' >"$REPO/blocked"
+  printf 'secret\n' >"$REPO/valid.env"
+  ignore_locally '*.env'
+
+  run_selection || return 1
+
+  [[ ${#ELIGIBLE_ENTRIES[@]} == 1 ]] || return 1
+  assert_selected valid.env || return 1
+  [[ $OUTPUT == "worktree-include: source has a symlink or non-directory parent: blocked/local.env" ]] ||
+    fail "unexpected selection diagnostics: $OUTPUT"
 }
 
 test_source_symlinked_parent_is_rejected() {
@@ -475,16 +530,27 @@ test_case_insensitive_structural_conflicts_are_warned() {
 }
 
 test_existing_destination_is_preserved() {
-  printf '.env\n' >"$REPO/.worktreeinclude"
+  printf '.env\ndir.env\nlink.env\n' >"$REPO/.worktreeinclude"
   printf 'source\n' >"$REPO/.env"
+  printf 'source\n' >"$REPO/dir.env"
+  printf 'source\n' >"$REPO/link.env"
   printf 'destination\n' >"$WORKTREE/.env"
-  ignore_locally '.env'
+  mkdir "$WORKTREE/dir.env"
+  ln -s missing "$WORKTREE/link.env"
+  ignore_locally '*.env'
 
   run_plugin
 
+  [[ $STATUS -eq 0 ]] || return 1
   assert_content "$WORKTREE/.env" destination || return 1
-  assert_output_contains "destination exists" || return 1
-  assert_output_excludes "symlink 0"
+  assert_directory "$WORKTREE/dir.env" || return 1
+  assert_missing "$WORKTREE/dir.env/dir.env" || return 1
+  assert_link_target "$WORKTREE/link.env" missing || return 1
+  assert_missing "$WORKTREE/missing" || return 1
+  [[ $OUTPUT == "worktree-include: destination exists: $WORKTREE/.env
+worktree-include: destination exists: $WORKTREE/dir.env
+worktree-include: destination exists: $WORKTREE/link.env" ]] ||
+    fail "expected only destination warnings: $OUTPUT"
 }
 
 test_destination_validation_finishes_before_installation() {
@@ -499,8 +565,9 @@ test_destination_validation_finishes_before_installation() {
   run_plugin
 
   assert_symlink "$WORKTREE/first.env" || return 1
-  assert_output_contains "destination has a symlink or non-directory parent" || return 1
-  assert_output_contains "symlink 1, skipped 0"
+  [[ $OUTPUT == "worktree-include: destination has a symlink or non-directory parent: $WORKTREE/config/second.env
+linked: $WORKTREE/first.env -> $REPO/first.env
+worktree-include: symlink 1, skipped 0" ]] || fail "unexpected preflight output: $OUTPUT"
 }
 
 test_case_insensitive_declaration_resolves_source_spelling() {
@@ -689,6 +756,8 @@ run_test "script is inert when sourced" test_script_is_inert_when_sourced
 run_test "nested leaves with tracked siblings" test_nested_leaf_with_tracked_siblings
 run_test "copy mode preserves leaf symlinks" test_copy_mode_copies_files_and_preserves_symlinks
 run_test "copy failure preserves partial destination" test_copy_failure_preserves_partial_destination
+run_test "source disappears after first copy" test_change_after_first_copy remove-source
+run_test "destination appears after first copy" test_change_after_first_copy occupy-destination
 run_test "leading slash and duplicate declarations" test_leading_slash_and_duplicate_declarations
 run_test "shared files ignore unsupported Git patterns" test_shared_file_ignores_unsupported_gitignore_patterns
 run_test "invalid literal paths are ignored" test_invalid_literal_paths_are_ignored
@@ -696,6 +765,7 @@ run_test "ordinary ineligible declarations are quiet" test_missing_tracked_and_n
 run_test "standard Git ignore sources are used" test_standard_git_ignore_sources_are_used
 run_test "global Git excludes are used" test_global_git_excludes_are_used
 run_test "directories and special files are skipped" test_directories_and_special_files_are_warned_and_skipped
+run_test "missing and non-directory source parents" test_missing_and_non_directory_source_parents
 run_test "source symlinked parents are rejected" test_source_symlinked_parent_is_rejected
 run_test "leaf symlinks to directories are allowed" test_leaf_symlink_to_directory_is_allowed
 run_test "structural destination conflicts are warned" test_structural_destination_conflicts_are_warned

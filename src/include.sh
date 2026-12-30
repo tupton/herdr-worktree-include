@@ -111,9 +111,34 @@ _worktree_include_inspect_parent_chain() {
   return 1
 }
 
+_worktree_include_validate_source_leaf() {
+  local source=$1 path=$2 stage=$3 status
+  local source_path=$source/$path
+
+  _worktree_include_inspect_parent_chain "$source" "$path"
+  status=$?
+  if ((status == 0)); then
+    _worktree_include_warn "source has a symlink or non-directory parent: $path"
+    return 1
+  fi
+  if ((status == 1)) && [[ -L $source_path || -f $source_path ]]; then
+    return 0
+  fi
+
+  if [[ $stage == install ]]; then
+    _worktree_include_warn "source is no longer a regular file or symlink: $source_path"
+  elif ((status == 2)) || [[ ! -e $source_path ]]; then
+    # Keep missing declarations until Git can resolve case differences.
+    [[ $stage == declaration ]] && return 0
+  else
+    _worktree_include_warn "not a regular file or symlink: $path"
+  fi
+  return 1
+}
+
 _worktree_include_read_declarations() {
   local source=$1 include_file=$2 ignore_case=$3 output_name=$4
-  local line number=0 path status key
+  local line number=0 path key
   local -A seen=()
   # shellcheck disable=SC2178 # The reference points to an indexed array.
   local -n output_ref=$output_name
@@ -132,17 +157,8 @@ _worktree_include_read_declarations() {
     [[ -z ${seen[$key]+set} ]] || continue
     seen[$key]=1
 
-    _worktree_include_inspect_parent_chain "$source" "$path"
-    status=$?
-    if ((status == 0)); then
-      _worktree_include_warn "source has a symlink or non-directory parent: $path"
-      continue
-    elif ((status == 1)) && [[ -e $source/$path && ! -L $source/$path && ! -f $source/$path ]]; then
-      _worktree_include_warn "not a regular file or symlink: $path"
-      continue
-    fi
-    # Missing paths remain candidates so Git can resolve case differences when
-    # core.ignoreCase is enabled. Git quietly omits genuinely missing paths.
+    # Git may omit unsupported types before we can warn about them.
+    _worktree_include_validate_source_leaf "$source" "$path" declaration || continue
     output_ref+=("$path")
   done <"$include_file"
 }
@@ -194,28 +210,6 @@ _worktree_include_select_ignored_untracked() {
       continue
     fi
     output_ref+=("${resolved_paths[$key]}")
-  done
-}
-
-_worktree_include_validate_source_leaves() {
-  local source=$1 candidates_name=$2 output_name=$3 path status
-  local -n candidates_ref=$candidates_name
-  # shellcheck disable=SC2178 # The reference points to an indexed array.
-  local -n output_ref=$output_name
-
-  output_ref=()
-  for path in "${candidates_ref[@]}"; do
-    _worktree_include_inspect_parent_chain "$source" "$path"
-    status=$?
-    if ((status == 0)); then
-      _worktree_include_warn "source has a symlink or non-directory parent: $path"
-    elif ((status == 2)); then
-      continue
-    elif [[ -L $source/$path || -f $source/$path ]]; then
-      output_ref+=("$path")
-    elif [[ -e $source/$path ]]; then
-      _worktree_include_warn "not a regular file or symlink: $path"
-    fi
   done
 }
 
@@ -307,9 +301,9 @@ _worktree_include_filter_tracked_conflicts() {
 }
 
 _worktree_include_select_eligible_leaf_entries_impl() {
-  local source=$1 worktree=$2 include_file=$3
+  local source=$1 worktree=$2 include_file=$3 path
   local source_ignore_case=false temp_dir='' cleanup_command
-  # shellcheck disable=SC2034 # The arrays are passed by name to private helpers.
+  # shellcheck disable=SC2034 # declarations is passed by name to private helpers.
   local -a declarations=() matched=() leaves=()
 
   temp_dir=$(mktemp -d "${TMPDIR:-/tmp}/herdr-worktree-include.XXXXXX" 2>/dev/null)
@@ -332,7 +326,10 @@ _worktree_include_select_eligible_leaf_entries_impl() {
   fi
   _worktree_include_select_ignored_untracked "$source" "$source_ignore_case" \
     "$temp_dir" declarations matched || return 1
-  _worktree_include_validate_source_leaves "$source" matched leaves
+  for path in "${matched[@]}"; do
+    _worktree_include_validate_source_leaf "$source" "$path" resolved || continue
+    leaves+=("$path")
+  done
   ((${#leaves[@]})) || return 0
 
   _worktree_include_filter_tracked_conflicts \
@@ -389,19 +386,10 @@ _worktree_include_select_eligible_leaf_entries() {
   _worktree_include_result_ref=("${_worktree_include_complete_result[@]}")
 }
 
-_worktree_include_install_entry() {
-  local mode=$1 source=$2 worktree=$3 entry=$4 status
-  local source_path=$source/$entry destination=$worktree/$entry
+_worktree_include_validate_destination() {
+  local worktree=$1 entry=$2
+  local destination=$worktree/$entry
 
-  _worktree_include_inspect_parent_chain "$source" "$entry"
-  status=$?
-  if ((status == 0)); then
-    _worktree_include_warn "source has a symlink or non-directory parent: $entry"
-    return 1
-  elif ((status == 2)) || [[ ! -L $source_path && ! -f $source_path ]]; then
-    _worktree_include_warn "source is no longer a regular file or symlink: $source_path"
-    return 1
-  fi
   if [[ -e $destination || -L $destination ]]; then
     _worktree_include_warn "destination exists: $destination"
     return 1
@@ -410,6 +398,15 @@ _worktree_include_install_entry() {
     _worktree_include_warn "destination has a symlink or non-directory parent: $destination"
     return 1
   fi
+  return 0
+}
+
+_worktree_include_install_entry() {
+  local mode=$1 source=$2 worktree=$3 entry=$4
+  local source_path=$source/$entry destination=$worktree/$entry
+
+  _worktree_include_validate_source_leaf "$source" "$entry" install || return 1
+  _worktree_include_validate_destination "$worktree" "$entry" || return 1
   if ! mkdir -p "${destination%/*}"; then
     _worktree_include_warn "could not create destination parent: ${destination%/*}"
     return 1
@@ -480,13 +477,8 @@ _worktree_include_main() {
 
   local entry
   for entry in "${eligible_entries[@]}"; do
-    if [[ -e $worktree/$entry || -L $worktree/$entry ]]; then
-      _worktree_include_warn "destination exists: $worktree/$entry"
-    elif _worktree_include_inspect_parent_chain "$worktree" "$entry"; then
-      _worktree_include_warn "destination has a symlink or non-directory parent: $worktree/$entry"
-    else
-      installable_entries+=("$entry")
-    fi
+    _worktree_include_validate_destination "$worktree" "$entry" || continue
+    installable_entries+=("$entry")
   done
   ((${#installable_entries[@]})) || return 0
 
