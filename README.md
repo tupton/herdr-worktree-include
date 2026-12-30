@@ -120,7 +120,7 @@ AND ignored and untracked in the main checkout
 AND free of structural conflicts in both Git indexes
 ```
 
-The plugin asks Git for ignored, untracked source leaves in one batch. If any valid leaves remain, it reads each checkout's index once to check for conflicts.
+The plugin keeps declarations with a missing source or parent so Git can resolve differences in capitalization when `core.ignoreCase` is enabled. It asks Git for ignored, untracked source leaves in one batch, then checks each returned path using Git's spelling. If the source is missing at that point, the plugin quietly omits it. If any valid leaves remain, the plugin reads each checkout's index once to check for conflicts.
 
 After Git omits exact source paths it already tracks, the plugin rejects a remaining entry with a warning if either index contains:
 
@@ -136,7 +136,9 @@ Before installing anything, the plugin checks every eligible destination. It che
 
 If the destination is absent, the plugin rejects any symlink or non-directory in its parent path before creating directories or writing the entry. Missing parent directories are allowed.
 
-Immediately before each installation, the plugin rechecks the source, then the destination. For example, if a source disappears after selection, the plugin warns, counts that entry as skipped, and continues with the next entry. The summary excludes entries rejected before installation and appears only if the plugin attempted at least one installation.
+The summary excludes entries rejected during selection or destination preflight. If no entries remain, the plugin prints no summary.
+
+Each installation attempt starts by rechecking the source, then the destination. If either check fails, the plugin warns, counts that entry as skipped, and continues with the next entry. For example, a source that disappears after selection counts as a skip.
 
 The plugin does not roll back completed entries, since another process may have changed the destination. A failed copy may leave a partial destination.
 
