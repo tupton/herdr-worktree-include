@@ -111,6 +111,10 @@ _worktree_include_inspect_parent_chain() {
   return 1
 }
 
+# A missing source or parent has a different meaning at each stage:
+# declaration: keep it so Git can resolve case differences.
+# resolved: quietly omit it after Git has supplied the path spelling.
+# install: warn and skip the entry because a selected source disappeared.
 _worktree_include_validate_source_leaf() {
   local source=$1 path=$2 stage=$3 status
   local source_path=$source/$path
@@ -128,7 +132,6 @@ _worktree_include_validate_source_leaf() {
   if [[ $stage == install ]]; then
     _worktree_include_warn "source is no longer a regular file or symlink: $source_path"
   elif ((status == 2)) || [[ ! -e $source_path ]]; then
-    # Keep missing declarations until Git can resolve case differences.
     [[ $stage == declaration ]] && return 0
   else
     _worktree_include_warn "not a regular file or symlink: $path"
@@ -390,6 +393,7 @@ _worktree_include_validate_destination() {
   local worktree=$1 entry=$2
   local destination=$worktree/$entry
 
+  # An existing destination takes warning precedence over an unsafe parent.
   if [[ -e $destination || -L $destination ]]; then
     _worktree_include_warn "destination exists: $destination"
     return 1
