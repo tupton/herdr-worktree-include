@@ -585,14 +585,20 @@ test_case_insensitive_declaration_resolves_source_spelling() {
 test_unsafe_destination_parent_is_skipped() {
   mkdir -p "$REPO/config" "$TEST_ROOT/outside"
   printf 'source\n' >"$REPO/config/local.env"
-  printf 'config/local.env\n' >"$REPO/.worktreeinclude"
-  ignore_locally 'config/local.env'
+  printf 'source\n' >"$REPO/config/existing.env"
+  printf 'original\n' >"$TEST_ROOT/outside/existing.env"
+  printf 'config/local.env\nconfig/existing.env\n' >"$REPO/.worktreeinclude"
+  ignore_locally 'config/*.env'
   ln -s "$TEST_ROOT/outside" "$WORKTREE/config"
 
   run_plugin
 
   assert_missing "$TEST_ROOT/outside/local.env" || return 1
-  assert_output_contains "destination has a symlink or non-directory parent"
+  [[ $STATUS -eq 0 ]] || return 1
+  assert_content "$TEST_ROOT/outside/existing.env" original || return 1
+  [[ $OUTPUT == "worktree-include: destination has a symlink or non-directory parent: $WORKTREE/config/local.env
+worktree-include: destination exists: $WORKTREE/config/existing.env" ]] ||
+    fail "unexpected destination warning precedence: $OUTPUT"
 }
 
 test_include_file_can_select_itself() {
