@@ -120,7 +120,7 @@ AND ignored and untracked in the main checkout
 AND free of structural conflicts in both Git indexes
 ```
 
-It asks Git for ignored, untracked source leaves in one batch, then reads the main and destination worktree indexes once each immediately before installation.
+The plugin asks Git for ignored, untracked source leaves in one batch. If any valid leaves remain, it reads each checkout's index once to check for conflicts.
 
 After Git omits exact source paths it already tracks, the plugin rejects a remaining entry with a warning if either index contains:
 
@@ -132,9 +132,13 @@ Tracked siblings are allowed. E.g. `src/.env` remains eligible when Git tracks o
 
 Index checks include tracked paths absent from disk, including sparse-checkout and index-only entries. They respect each checkout's `core.ignoreCase` setting.
 
-The plugin never replaces an existing destination file, directory, or symlink. It also refuses to traverse a destination parent that is a symlink or non-directory.
+Before installing anything, the plugin checks every eligible destination. It checks for an existing file, directory, or symlink (including a broken link) first. This lookup can follow a symlink in a parent directory, even outside the worktree. If the destination exists, the plugin warns `destination exists` and leaves it untouched.
 
-The plugin completes selection and index checks before installation. After installation starts, a failed entry does not stop later entries. It does not roll back completed entries, since another process may have changed the destination. A failed copy may leave a partial destination.
+If the destination is absent, the plugin rejects any symlink or non-directory in its parent path before creating directories or writing the entry. Missing parent directories are allowed.
+
+Immediately before each installation, the plugin rechecks the source, then the destination. For example, if a source disappears after selection, the plugin warns, counts that entry as skipped, and continues with the next entry. The summary excludes entries rejected before installation and appears only if the plugin attempted at least one installation.
+
+The plugin does not roll back completed entries, since another process may have changed the destination. A failed copy may leave a partial destination.
 
 These checks reduce race windows. They cannot make shell filesystem operations atomic with concurrent index or filesystem changes.
 
